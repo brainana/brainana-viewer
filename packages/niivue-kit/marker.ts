@@ -3,10 +3,10 @@
 // and reused across every displayed surface, so the pin tracks the same anatomical vertex on
 // pial / white / inflated / sphere. The pin is a slim, vertically-elongated ellipsoid oriented
 // along the surface normal and lifted outward so it rests ON the surface rather than half-buried.
-import { Niivue, NVMesh } from '@niivue/niivue'
+import { createMesh, type NiiVue } from '@niivue/niivue/webgl2'
 
 const MARKER_NAME = 'selected-location'
-const MARKER_RGBA = new Uint8Array([255, 196, 0, 255]) // amber, matches v1.2.25
+const MARKER_RGBA = 0xff00c4ff // amber, R in the low byte
 // A small pin, slightly elongated along the surface normal so it reads as a marker.
 const R_RADIAL = 0.55 // half-width across the surface
 const R_HEIGHT = 0.9 // half-length along the surface normal
@@ -59,12 +59,12 @@ function alignYToNormal(p: [number, number, number], n: [number, number, number]
 }
 
 export class Marker {
-  #nv: Niivue
+  #nv: NiiVue
   #scale = 1
   #base = uvSphere(10, 14, 1)
   #visible = true
 
-  constructor(nv: Niivue) {
+  constructor(nv: NiiVue) {
     this.#nv = nv
   }
 
@@ -82,33 +82,25 @@ export class Marker {
     return R_HEIGHT * this.#scale
   }
 
-  #existing(): NVMesh | undefined {
-    return (this.#nv.meshes as NVMesh[]).find((m) => m.name === MARKER_NAME)
+  #index(): number {
+    return this.#nv.meshes.findIndex((m) => m.name === MARKER_NAME)
   }
 
   clear(): void {
-    const m = this.#existing()
-    if (m) this.#nv.removeMesh(m)
+    const index = this.#index()
+    if (index >= 0) void this.#nv.removeMesh(index)
   }
 
-  // Hide/show without recomputing geometry.
   setVisible(visible: boolean): void {
     this.#visible = visible
-    const m = this.#existing()
-    if (m) {
-      m.visible = visible
-      this.#nv.drawScene()
-    }
+    const index = this.#index()
+    if (index >= 0) void this.#nv.setMesh(index, { visible })
   }
 
   // Place the marker at a world coordinate, oriented along (and lifted out from) the surface
   // normal so it rests on top of the surface. `normal` should point outward from the surface.
   setWorld(xyz: [number, number, number] | null, normal: [number, number, number] | null = null): void {
-    this.clear()
-    if (!xyz) {
-      this.#nv.drawScene()
-      return
-    }
+    if (!xyz) return this.clear()
     const n = normalize(normal ?? [0, 1, 0])
     // Lift the CENTRE out by the pin's (scaled) half-height so its base rests at the picked vertex
     // and the whole body sits ON the surface — otherwise, especially at larger sizes/zoom, most of
@@ -125,10 +117,12 @@ export class Marker {
       pts[i + 1] = rp[1] + cy
       pts[i + 2] = rp[2] + cz
     }
-    const gl = (this.#nv as unknown as { gl: WebGL2RenderingContext }).gl
-    const mesh = new NVMesh(pts, this.#base.tris, MARKER_NAME, MARKER_RGBA, 1, true, gl)
-    mesh.visible = this.#visible
-    this.#nv.addMesh(mesh)
-    this.#nv.drawScene()
+    const index = this.#index()
+    if (index >= 0) {
+      this.#nv.updateMeshPositions(index, pts)
+      return
+    }
+    const colors = new Uint32Array(pts.length / 3).fill(MARKER_RGBA)
+    void this.#nv.addMesh(createMesh(pts, this.#base.tris, colors, { name: MARKER_NAME, visible: this.#visible }))
   }
 }

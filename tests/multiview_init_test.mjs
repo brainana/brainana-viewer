@@ -1,83 +1,86 @@
-// MultiView's NiiVue initialisation order (audit finding N2).
-//
-// Niivue.attachToCanvas is ASYNC — it returns a Promise, and NiiVue's own docs await it — but a
-// constructor cannot await. So MultiView used to fire both attachments and then immediately call
-// setSliceType and assign .opts against instances whose GL context might not be attached yet. It
-// worked because NiiVue tolerated the ordering, not because anything guaranteed it; that is the
-// kind of assumption a Chromium/NiiVue upgrade quietly stops honouring, and the symptom would be
-// an intermittently blank canvas rather than an error.
-//
-// initNiivuePair is the ordering, extracted so it can be driven by fakes and asserted here.
 import assert from 'node:assert/strict'
-import { initNiivuePair } from '../apps/viewer/src/niivue/multiView.ts'
+import { mock } from 'node:test'
+import { NiiVue, SHOW_RENDER, SLICE_TYPE, createNiftiHeader, hdrToArrayBuffer } from '@niivue/niivue/webgl2'
+import { MultiView } from '../apps/viewer/src/niivue/multiView.ts'
 
-let passed = 0
-const ok = (name) => {
-  passed++
-  console.log(`  ok - ${name}`)
+const slices = Promise.withResolvers()
+const render = Promise.withResolvers()
+const attach = mock.method(NiiVue.prototype, 'attachToCanvas', (canvas) => canvas.promise)
+mock.method(NiiVue.prototype, 'drawScene', () => {})
+
+const pending = MultiView.create(slices, render, { dataUrl: (url) => url })
+slices.resolve()
+await Promise.resolve()
+assert.equal(attach.mock.callCount(), 2)
+assert.equal(attach.mock.calls[0].this.showRender, SHOW_RENDER.AUTO)
+assert.equal(attach.mock.calls[1].this.sliceType, SLICE_TYPE.MULTIPLANAR)
+render.resolve()
+const view = await pending
+assert.equal(view.slices.showRender, SHOW_RENDER.NEVER)
+assert.equal(view.slices.sliceType, SLICE_TYPE.MULTIPLANAR)
+assert.equal(view.render.sliceType, SLICE_TYPE.RENDER)
+assert.equal(view.render.is3DCrosshairVisible, false)
+assert.ok(view.render.hasColormap('brainana_curvature'))
+console.log('  ok - both canvases attach before the slice and surface settings diverge')
+
+const hdr = createNiftiHeader([1, 1, 1], [1, 1, 1], [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 16)
+hdr.dims[0] = 4
+hdr.dims[4] = 2
+const file = new File([hdrToArrayBuffer(hdr), new Uint8Array(4), Float32Array.of(1, 11)], 'map.nii')
+await view.setBaseVolume(file)
+let selected = true
+const loading = view.loadAtlasOverlay(file, () => 1, 'atlas', () => selected)
+selected = false
+view.removeAtlas()
+await loading
+assert.equal(view.slices.volumes.length, 1)
+console.log('  ok - a late atlas cannot reappear after deselection')
+
+await view.loadFunctional(file, 'brainana_eccentricity', 1, () => true)
+view.applyFunctional(1, 0, 2, 'brainana_eccentricity', 1, 0, 20, 0, 20)
+await view.slices.whenUpdatesSettle()
+const overlay = view.slices.volumes[1]
+assert.equal(overlay.frame4D, 1)
+assert.ok(overlay.img[1] < 0)
+assert.equal(view.sampleFunctionFrame([0, 0, 0], 1), 11)
+console.log('  ok - thresholding a displayed frame preserves its unmasked report value')
+
+// A 3-voxel, 1 mm grid centred on the origin, and a 5-voxel one that widens the scene bounds.
+const cube = (n, name, value = 1) => {
+  const h = createNiftiHeader([n, n, n], [1, 1, 1], [1, 0, 0, -(n >> 1), 0, 1, 0, -(n >> 1), 0, 0, 1, -(n >> 1), 0, 0, 0, 1], 16)
+  return new File([hdrToArrayBuffer(h), new Uint8Array(4), new Float32Array(n ** 3).fill(value)], name)
 }
+const near = (actual, expected) => actual.forEach((v, i) => assert.ok(Math.abs(v - expected[i]) < 1e-4, `${actual} != ${expected}`))
+view.removeFunctional()
+await view.setBaseVolume(cube(3, 'small.nii'))
+view.moveCrosshairToWorld([1, 0, -1])
+await view.loadAtlasOverlay(cube(5, 'wide.nii'), () => 1, 'wide', () => true)
+near(view.slices.getCrosshairPos(), [1, 0, -1])
+view.removeAtlas()
+near(view.slices.getCrosshairPos(), [1, 0, -1])
+await view.setBaseVolume(cube(5, 'wide.nii'))
+near(view.slices.getCrosshairPos(), [1, 0, -1])
+console.log('  ok - the selected point survives changes to the scene bounds')
 
-// A stand-in for Niivue that records the order of what happens to it and lets the test decide when
-// attachment completes.
-function fakeNiivue(log, name) {
-  let release
-  const attached = new Promise((resolve) => (release = resolve))
-  const nv = {
-    name,
-    attachedYet: false,
-    opts: new Proxy({}, {
-      set(target, prop, value) {
-        log.push(`${name}.opts.${String(prop)}`)
-        target[prop] = value
-        return true
-      },
-    }),
-    attachToCanvas: async () => {
-      log.push(`${name}.attachToCanvas:start`)
-      await attached
-      nv.attachedYet = true
-      log.push(`${name}.attachToCanvas:done`)
-      return nv
-    },
-    setSliceType: (t) => log.push(`${name}.setSliceType(${t})[attached=${nv.attachedYet}]`),
-    addColormap: () => log.push(`${name}.addColormap[attached=${nv.attachedYet}]`),
-  }
-  return { nv, release: () => release() }
-}
+const first = view.loadReportVolume('ARM1', cube(3, 'a.nii', 4))
+view.clearReportVolumes()
+await Promise.all([first, view.loadReportVolume('ARM1', cube(3, 'b.nii', 9))])
+assert.equal(view.sampleReportVolume('ARM1'), 9)
+view.clearReportVolumes()
+const late = view.loadReportVolume('ARM1', cube(3, 'a.nii', 4))
+view.clearReportVolumes()
+await late
+assert.equal(view.sampleReportVolume('ARM1'), null)
+console.log('  ok - a late report atlas cannot reach the next scan')
 
-const log = []
-const slices = fakeNiivue(log, 'slices')
-const render = fakeNiivue(log, 'render')
-
-const pending = initNiivuePair(slices.nv, render.nv, {}, {})
-
-// Nothing may be configured while attachment is still in flight.
-await new Promise((r) => setTimeout(r, 10))
-const configuredEarly = log.filter((l) => /setSliceType|addColormap|\.opts\./.test(l))
-assert.deepEqual(configuredEarly, [], `nothing is configured before attachment resolves, but saw: ${configuredEarly.join(', ')}`)
-ok('no configuration happens while attachToCanvas is still pending')
-
-slices.release()
-render.release()
-await pending
-
-// Everything that did happen, happened after BOTH attachments finished.
-assert.ok(log.includes('slices.attachToCanvas:done') && log.includes('render.attachToCanvas:done'), 'both canvases attached')
-for (const entry of log.filter((l) => /setSliceType|addColormap|\.opts\./.test(l))) {
-  assert.ok(!entry.includes('attached=false'), `${entry} ran before its instance was attached`)
-}
-const lastAttach = Math.max(log.indexOf('slices.attachToCanvas:done'), log.indexOf('render.attachToCanvas:done'))
-const firstConfig = log.findIndex((l) => /setSliceType|addColormap|\.opts\./.test(l))
-assert.ok(firstConfig > lastAttach, 'the first configuration call comes after the last attachment')
-ok('every configuration call runs after both attachments have completed')
-
-// And the configuration it was supposed to apply actually got applied.
-assert.ok(log.some((l) => l.startsWith('slices.setSliceType')), 'the slice montage type is set')
-assert.ok(log.some((l) => l.startsWith('render.setSliceType')), 'the render type is set')
-assert.ok(log.some((l) => l === 'slices.opts.multiplanarShowRender'), 'the slices instance keeps pure planes')
-assert.ok(log.some((l) => l === 'render.opts.isOrientCube'), 'the orientation cube is disabled')
-assert.ok(log.some((l) => l === 'slices.opts.crosshairColor') && log.some((l) => l === 'render.opts.crosshairColor'), 'both crosshairs are tinted')
-assert.ok(log.some((l) => l.startsWith('slices.addColormap')) && log.some((l) => l.startsWith('render.addColormap')), 'colormaps are registered on both')
-ok('the full display configuration is still applied')
-
-console.log(`\nmultiview_init: ${passed} checks passed`)
+const lateBase = view.setBaseVolume(cube(3, 'late.nii'))
+await view.setBaseVolume(null)
+assert.equal(await lateBase, false)
+assert.deepEqual(view.loadedAssets(), [])
+assert.equal(view.slices.volumes.length, 0)
+let emitted
+view.onCrosshair(({ mm }) => (emitted = mm))
+view.moveCrosshairToWorld([1, 2, 3])
+assert.deepEqual(emitted, [1, 2, 3])
+console.log('  ok - clearing the base volume cancels a pending one and leaves points selectable')
+mock.restoreAll()

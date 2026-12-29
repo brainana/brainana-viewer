@@ -159,7 +159,7 @@ A `DataSource` is the uniform interface the runtime talks to: `listMonkeys`, `bu
   masking) live on the slices; cortical **surfaces**, **morphology shading** (curvature
   binary/continuous · sulc · thickness), the precomputed **atlas/function surface layer**, and the
   draggable **yellow marker** live on the render. Custom retinotopy/somatotopy/curvature LUTs are
-  registered on both instances.
+  registered globally.
 - **Panels & controls** (`ui/`): atlas (generic — every atlas in the manifest, including continuous
   float-scalar atlases such as CortHierarchy rendered via a colormap), morphology, and function pickers; a unified
   **Color display** section (colormap picker, legend, display range, clip) that targets whichever

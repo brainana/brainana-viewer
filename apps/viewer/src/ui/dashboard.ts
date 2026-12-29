@@ -29,8 +29,8 @@ import { drawVisualField } from './visualFieldPlot.ts'
 import { h, errorText, selectField, asyncHandler } from '@brainana/ui/dom.ts'
 import { createSlider } from '@brainana/ui/components/slider.ts'
 import { mountSourcesDialog } from './dialogs/sources.ts'
-import { buildColormapAssets, availableColormaps } from '../niivue/colormaps.ts'
-import { baseColormapKey, buildColormapRegistry, isReversedKey, reversedKey, toggleReversedKey, type ColormapInfo } from '../data/colormap.ts'
+import { buildColormapAssets, colormapLut } from '../niivue/colormaps.ts'
+import { baseColormapKey, buildColormapRegistry, isReversedKey, toggleReversedKey, type ColormapInfo } from '../data/colormap.ts'
 import { surfaceLutFromColormap } from '../data/functional.ts'
 import { createColorDisplay, type ColorDisplay, type ColorDisplayTarget } from './components/colorDisplay.ts'
 import { collectAtlasRows, collectVertex, collectMorphology, collectRetinotopy, collectSomatotopy, collectVisualFieldPoints } from '../report/collect.ts'
@@ -765,16 +765,44 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     loadingOverlay.hidden = true
   }
   const showError = (text: string): void => {
-    loadingText.textContent = text
+    loadingText.textContent = `${text} (click to dismiss)`
     loadingText.classList.add('error')
     loadingOverlay.classList.add('is-error')
     loadingOverlay.hidden = false
   }
+  // One failed asset must not block a good scan. A failed scan load stays covered: its assets are mixed.
+  loadingOverlay.addEventListener('click', () => {
+    if ((scanLoaded || !manifest) && loadingOverlay.classList.contains('is-error')) hideLoading()
+  })
   // --- state wiring ---
   let view: MultiView | null = null
   let marker: Marker | null = null
   let gizmo: OrientationGizmo | null = null
   let manifest: Manifest | null = null
+  // False from the start of a scan load until it succeeds, or fails with the previous scan intact.
+  let scanLoaded = false
+  let loadedManifest: Manifest | null = null // the manifest the assets on screen came from
+  // Volume and overlay loads in flight. A report reads the view over several awaits, so it waits for these.
+  let pendingLoads = 0
+  const trackLoad = async <T>(load: Promise<T>): Promise<T> => {
+    pendingLoads++
+    syncReportControls()
+    try {
+      return await load
+    } finally {
+      pendingLoads--
+      syncReportControls()
+    }
+  }
+  // Repaint from a control. A repaint fetches again if the layer failed to load earlier.
+  const repaintSurface = (paint: Promise<void>): void => {
+    const run = loadRun
+    const atlas = atlasToken
+    const func = funcToken
+    trackLoad(paint).catch((err) => {
+      if (run === loadRun && atlas === atlasToken && func === funcToken) showError(errorText(err))
+    })
+  }
   let currentNode: SurfaceNode | null = null
 
   // Editable crosshair coordinates: X/Y/Z (world mm) and I/J/K (base-volume voxel). Typing a value
@@ -835,7 +863,11 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     const setOverlay = (value: string | null): void => {
       overlayEl.textContent = value ?? '—'
     }
-    return { el, update, setOverlay }
+    const clear = (): void => {
+      for (const inp of [xIn, yIn, zIn, iIn, jIn, kIn]) inp.value = ''
+      hemiEl.textContent = '—'
+    }
+    return { el, update, setOverlay, clear }
   })()
   // Mount the editable editor into the Coordinates subpanel (built into the info panel above).
   {
@@ -929,6 +961,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   // `lastFuncChoice` remember each overlay's selection so re-entering its tab restores it.
   let dockedTab: 'atlas' | 'morphology' | 'function' | 'longitudinal' | null = null
   let lastAtlasSel: AtlasSelection | null = null
+  let wantedAtlas: AtlasSelection | null = null // latest selection, possibly still loading
+  let activeAtlas: AtlasSelection | null = null // painted now, unlike the remembered lastAtlasSel
   let lastFuncChoice: FunctionChoice | null = null
   let lastChangeChoice: ChangeChoice | null = null
 
@@ -947,15 +981,16 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   function applyAtlasColormap(): void {
     if (!view) return
     if (atlasColormap) {
-      const cmapLut = colormapLuts[atlasColormap] ?? view.colormapLut(atlasColormap)
+      const cmapLut = colormapLuts[atlasColormap] ?? colormapLut(atlasColormap)
       if (!cmapLut) return
       const range = { min: atlasDisplayMin, max: atlasDisplayMax }
       const clip = { lo: atlasClipLo, hi: atlasClipHi }
       view.setAtlasContinuous(cmapLut, range, clip) // volume slices
-      if (atlasSurfacePair) void view.setAtlasSurfaceContinuous(atlasSurfacePair, cmapLut, range, atlasOpacity, clip) // surface
+      if (atlasSurfacePair) repaintSurface(view.setAtlasSurfaceContinuous(atlasSurfacePair, cmapLut, range, () => atlasOpacity, clip)) // surface
+      else repaintSurface(applyOverlay()) // no surface pair: drop the previous atlas's layer
     } else {
       if (atlasEntries.length) view.setAtlasColortable(buildLabelColortable(atlasEntries, { seed: atlasSeed, hidden: atlasHidden })) // slices (keeps negatives)
-      void view.updateSurfaceOverlayTable(buildLabelColortable(atlasEntries, { seed: atlasSeed, hidden: atlasHidden, clipNegative: true })) // surface
+      repaintSurface(applyOverlay())
     }
   }
 
@@ -969,16 +1004,19 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   // still go through applySurface (which reloads geometry).
   const applyOverlay = async (): Promise<void> => {
     if (!view) return
-    await view.setSurfaceOverlay(buildSurfaceOverlay())
+    await view.setSurfaceOverlay(buildSurfaceOverlay(), () => atlasOpacity)
   }
 
   let atlasToken = 0
-  const selectAtlas = async (sel: AtlasSelection | null): Promise<void> => {
+  const selectAtlas = (sel: AtlasSelection | null): Promise<void> => trackLoad(loadAtlas(sel))
+  const loadAtlas = async (sel: AtlasSelection | null): Promise<void> => {
     if (!view || !manifest) return
     const token = ++atlasToken // latest-wins guard against rapid atlas switches
-    atlasColormap = null // a new atlas selection starts categorical
+    wantedAtlas = sel
     atlasPanel?.setActive(sel)
     if (!sel) {
+      activeAtlas = null
+      atlasColormap = null
       view.removeAtlas()
       legend.clear()
       atlasEntries = []
@@ -999,8 +1037,10 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         const tsv = await (await client.apiFetch(entry.labels)).text()
         parsed = parseAtlasTsv(tsv)
       }
-      await view.loadAtlasOverlay(entry.volume, atlasOpacity, entry.name)
+      if (token !== atlasToken) return
+      await view.loadAtlasOverlay(entry.volume, () => atlasOpacity, entry.name, () => token === atlasToken)
       if (token !== atlasToken) return // a newer selection superseded this one
+      activeAtlas = sel // until now the previous atlas is still the one on screen
       atlasHidden = new Set()
       atlasSurfacePair = entry.surface ?? null
       atlasContinuous = view.atlasIsContinuous()
@@ -1030,8 +1070,11 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         await applyOverlay() // load + color the surface .func.gii categorically (no base-surface reload)
       }
       refreshColorDisplay()
-    } catch {
-      // atlas load failure is non-fatal — leave the previous overlay in place
+    } catch (err) {
+      if (token !== atlasToken) return
+      // The previous overlay may belong to another scan, so clear rather than keep it.
+      await selectAtlas(null)
+      showError(errorText(err))
     }
   }
 
@@ -1046,8 +1089,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
 
   const applySurface = async (kind: string): Promise<void> => {
     if (!view || !manifest) return
-    const pair = manifest.surfaces[kind as keyof Manifest['surfaces']]
-    await view.setSurface(pair, morphologyShapePairs(manifest), buildSurfaceOverlay(), morphDisplay())
+    const pair = manifest.surfaces[kind as keyof Manifest['surfaces']] ?? null
+    await view.setSurface(pair, morphologyShapePairs(manifest), morphDisplay())
     // Note: no auto-fit here — the initial fit runs in the load flow (after the layout sizes the
     // pane); switching surface type keeps the current zoom/orientation (Req 11).
     applyHemiVisibility()
@@ -1078,10 +1121,10 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     for (const b of fovBtns) {
       const mode = b.dataset.fov as FovMode
       b.classList.toggle('active', mode === fovMode)
-      b.disabled = mode === 'full' && !available
+      b.disabled = !scanLoaded || (mode === 'full' && !available)
       b.title = mode === 'full' ? tip : (FOV_MODES.find((m) => m.mode === mode)?.title ?? '')
     }
-    volSelect.disabled = fovMode === 'full'
+    volSelect.disabled = !scanLoaded || fovMode === 'full'
     volSelect.title =
       fovMode === 'full'
         ? 'Switch FOV back to best to choose a base volume — full FOV has only the uncropped conform.'
@@ -1109,7 +1152,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       // The full-FOV image is the conform stage, not the preproc one, so its intensity range differs;
       // syncVolumeControls() re-seeds the display window from the new volume rather than carrying the
       // old one over. Skipped when a newer load superseded this one.
-      if (await view.setBaseVolume(url, paneState().vol ? 1 : 0)) syncVolumeControls()
+      if (!(await trackLoad(view.setBaseVolume(url, paneState().vol ? 1 : 0)))) return
+      syncVolumeControls()
       fovMode = effective
       syncFovControls()
     } catch (err) {
@@ -1138,7 +1182,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       if (!vol) return
       try {
         // Only reachable in 'best' — the dropdown is disabled in 'full'.
-        if (await view.setBaseVolume(vol.url, paneState().vol ? 1 : 0)) {
+        if (await trackLoad(view.setBaseVolume(vol.url, paneState().vol ? 1 : 0))) {
           syncVolumeControls() // re-seed the underlay rail for the switched volume's intensity range
         }
         store.set('volumeKey', vol.key)
@@ -1147,16 +1191,33 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         // the fov switch above: a dropdown that silently keeps showing the old volume is
         // indistinguishable from one that worked.
         showError(errorText(err))
+        if (manifest.volumes[Number(volSelect.value)] !== vol) return // a newer choice or scan took over
+        const shown = view.loadedAssets().find((a) => a.role === 'base volume')?.url
+        volSelect.value = String(manifest.volumes.findIndex((v) => v.url === shown))
       }
     }),
   )
   surfSelect.addEventListener('change', () => {
     store.set('surfaceKind', surfSelect.value)
-    void (async () => {
-      await applySurface(surfSelect.value)
-      // The mesh reload drops the function-on-surface layer; re-apply it so the overlay persists.
-      await applyFunctionSurface()
-    })()
+    const kind = surfSelect.value
+    const mf = manifest
+    trackLoad((async () => {
+      try {
+        await applySurface(kind)
+      } catch (err) {
+        if (surfSelect.value !== kind || manifest !== mf) return // a newer choice or scan took over
+        surfSelect.value = '' // the old meshes are already gone
+        await applySurface('')
+        await selectChange(null)
+        throw err
+      }
+      // loadMeshes replaces all layers. Restore the active overlay on the new geometry.
+      if (atlasSurfacePair) {
+        if (atlasColormap) applyAtlasColormap()
+        else await applyOverlay()
+      } else if (changeChoice) await selectChange(changeChoice) // resets the choice on failure
+      else await applyFunctionSurface()
+    })()).catch((err) => showError(errorText(err)))
   })
   surfCheck.addEventListener('change', () => {
     if (!surfCheck.checked) lastUnchecked = 'surf'
@@ -1241,10 +1302,13 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       funcSurfaceFrames = null
       return false
     }
+    const token = funcToken
     const [left, right] = await Promise.all([
       client.apiFetch(pair.left).then((x) => x.text()).then((t) => parseGiftiFloat32(t)),
       client.apiFetch(pair.right).then((x) => x.text()).then((t) => parseGiftiFloat32(t)),
     ])
+    if (!left.length || !right.length) throw new Error('A function surface file has no values.')
+    if (token !== funcToken) return false // the cache is keyed by kind only, which scans share
     funcSurfaceFrames = { kind: choice.kind, left, right }
     return true
   }
@@ -1272,7 +1336,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     const { valueFrame, fFrame } = funcChoice.mode
     // Build the surface LUT from the ACTIVE colormap so the picker recolors the surface too. Prefer
     // the prebuilt asset, fall back to a live LUT lookup, and only then to the built-in retinotopy ramp.
-    const cmapLut = colormapLuts[funcColormapKey()] ?? view.colormapLut(funcColormapKey())
+    const cmapLut = colormapLuts[funcColormapKey()] ?? colormapLut(funcColormapKey())
     const lut = cmapLut ? surfaceLutFromColormap(cmapLut, funcBrightness).lut : createFunctionalSurfaceLut(mode, funcBrightness).lut
     // Quantize over the user display window for maps that expose one (somatotopy) so the surface
     // tracks the same contrast as the volume's display-range remap; retinotopy (polar/eccentricity)
@@ -1374,16 +1438,15 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   // func-surface layer race (never fire a second applyFunctionSurface() alongside this).
   const applyFunctionColor = (): void => {
     applyFunctionNow()
-    void applyFunctionSurface()
+    repaintSurface(applyFunctionSurface())
   }
 
   // Preserved function display settings, carried verbatim across a monkey switch (else recomputed to
   // this map's defaults). Passing these THROUGH selectFunction keeps the surface application a single
-  // pass — applying it via a second applyFunctionSurface() would race the first (from inside
-  // selectFunction) on the shared surface layer and can leave it with the default gray colormap,
-  // painting every masked vertex opaque black.
+  // pass on the shared surface layer.
   type FuncPreserve = { threshold: number; colormap: string | null; calMin: number; calMax: number; clipLo: number | null; clipHi: number | null }
-  const selectFunction = async (choice: FunctionChoice | null, preserve?: FuncPreserve): Promise<void> => {
+  const selectFunction = (choice: FunctionChoice | null, preserve?: FuncPreserve): Promise<void> => trackLoad(loadFunction(choice, preserve))
+  const loadFunction = async (choice: FunctionChoice | null, preserve?: FuncPreserve): Promise<void> => {
     if (!view || !manifest) return
     const token = ++funcToken
     funcChoice = choice
@@ -1398,9 +1461,10 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       funcCalMax = preserve ? preserve.calMax : choice.mode.calMax
     }
     functionPanel?.setActive(choice ? choiceKey(choice) : null)
+    // The old map must not show under the new choice while it loads.
+    view.removeFunctional()
+    view.clearSurfaceFunctionLayers()
     if (!choice) {
-      view.removeFunctional()
-      view.clearSurfaceFunctionLayers()
       refreshColorDisplay()
       updateFunctionReport()
       updateVisualField()
@@ -1409,7 +1473,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     const map = choice.kind === 'retinotopy' ? manifest.function.retinotopy : manifest.function.somatotopy
     if (!map) return
     try {
-      await view.loadFunctional(map.combined, choice.mode.colormap, funcOpacity)
+      await view.loadFunctional(map.combined, choice.mode.colormap, funcOpacity, () => token === funcToken)
       if (token !== funcToken) return
       if (choice.mode.fFrame != null) {
         const { min, max } = finiteExtrema(view.scaledFrame(choice.mode.fFrame))
@@ -1420,10 +1484,12 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         funcThreshold = preserve ? preserve.threshold : 0
         functionPanel?.setThresholdBounds(0, 0, 0)
       }
-      applyFunctionColor() // single vol+surf pass (one applyFunctionSurface — see race note above)
+      applyFunctionColor() // single vol+surf pass
       updateFunctionReport()
       updateVisualField()
     } catch (err) {
+      if (token !== funcToken) return
+      await selectFunction(null)
       showError(errorText(err))
     }
   }
@@ -1477,7 +1543,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   // switch returned the PREVIOUS scan's vertex arrays -- painted on the new mesh, reported at the
   // crosshair, and carried into the report's display range, all without a visible symptom.
   const changeValues = new Map<string, [Float32Array, Float32Array]>()
-  const changeCacheKey = (mapKey: string): string => `${manifest?.scan?.id ?? manifest?.id ?? '?'}::${mapKey}`
+  const changeCacheKey = (mapKey: string): string => `${store.get('sourceId')}::${manifest?.scan?.id ?? manifest?.id ?? '?'}::${mapKey}`
   const cachedChange = (mapKey: string): [Float32Array, Float32Array] | undefined => changeValues.get(changeCacheKey(mapKey))
 
   const changeMapFor = (choice: ChangeChoice | null) =>
@@ -1498,7 +1564,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
             .then((t) => parseGiftiFloat32(t)[0]),
         ),
       )
-      if (!l || !r) return null
+      if (!l || !r) throw new Error('The file has no values.')
       const pair: [Float32Array, Float32Array] = [l, r]
       changeValues.set(cacheKey, pair)
       return pair
@@ -1522,8 +1588,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
 
   // Single-flight, with coalescing. The previous token only guarded the LOAD: on a cache hit
   // loadChangeValues resolves on a microtask, so a second call cleared the token check and entered
-  // setChangeSurface while the first was still inside it -- and #ensureFunctionLayer splices the
-  // layer out before re-adding it, so the two interleave on one slot and the surface goes black.
+  // setChangeSurface while the first was still inside it, and the two interleaved on one layer and
+  // left the surface black.
   // A slider drag during the first paint was enough to trigger it.
   //
   // Serialising the whole apply is the discipline the comment above promises. Coalescing keeps a
@@ -1553,16 +1619,14 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   const applyChangeSurfaceOnce = async (): Promise<void> => {
     if (!view) return
     const map = changeMapFor(changeChoice)
-    if (!map) {
-      view.clearChangeSurface()
-      return
-    }
+    if (!map) return // selectChange(null) already cleared, and another overlay may own the layer now
     const values = await loadChangeValues(map.key, map.left, map.right)
     // A newer apply is already waiting: skip this paint rather than flashing a superseded map,
     // and let the loop repaint from the latest state.
-    if (changeApplyQueued || !values) return
+    // Likewise if another overlay took the shared surface layer while the values loaded.
+    if (changeApplyQueued || !values || changeMapFor(changeChoice) !== map) return
     const window = changeWindow(values, map.signed)
-    const cmapLut = colormapLuts[changeColormapKey()] ?? view.colormapLut(changeColormapKey())
+    const cmapLut = colormapLuts[changeColormapKey()] ?? colormapLut(changeColormapKey())
     if (!cmapLut) {
       // No fallback ramp here on purpose. The functional overlay can fall back to its built-in
       // retinotopy ramp because that ramp IS its natural colouring; borrowing it for a signed
@@ -1631,9 +1695,15 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     if (map) roiRateTable.setStatistic(map.statistic as Statistic)
   }
 
-  const selectChange = async (choice: ChangeChoice | null): Promise<void> => {
-    changeChoice = changeMapFor(choice) ? choice : null
-    if (changeChoice) lastChangeChoice = changeChoice
+  const selectChange = (choice: ChangeChoice | null): Promise<void> => trackLoad(loadChange(choice))
+  const loadChange = async (choice: ChangeChoice | null): Promise<void> => {
+    const previousMap = changeMapFor(changeChoice)
+    changeChoice = surfSelect.value && changeMapFor(choice) ? choice : null // drawn only on the surface
+    if (changeChoice) {
+      // Rates and means differ by orders of magnitude, so a threshold does not carry between maps.
+      if (!lastChangeChoice || changeKey(lastChangeChoice) !== changeKey(changeChoice)) changeThreshold = 0
+      lastChangeChoice = changeChoice
+    }
     longPanel?.setActive(changeChoice ? changeKey(changeChoice) : null)
     if (!changeChoice) {
       view?.clearChangeSurface()
@@ -1643,16 +1713,24 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       return
     }
     const map = changeMapFor(changeChoice)
+    if (map !== previousMap) view?.clearChangeSurface() // the old map must not show under the new choice
     // Seed the threshold slider from the data actually loaded, not from a guess: a rate is ~0.01,
     // so a fixed 0..1 slider would be unusable.
     if (map) {
       const values = await loadChangeValues(map.key, map.left, map.right)
-      if (values) {
-        const window = changeWindow(values, map.signed)
-        longPanel?.setThresholdBounds(Math.max(Math.abs(window.min), Math.abs(window.max)), changeThreshold)
-      }
+      if (changeMapFor(changeChoice) !== map) return // a newer selection owns the shared layer
+      if (!values) return selectChange(null) // loadChangeValues has shown the error
+      const window = changeWindow(values, map.signed)
+      longPanel?.setThresholdBounds(Math.max(Math.abs(window.min), Math.abs(window.max)), changeThreshold)
     }
-    await applyChangeSurface()
+    try {
+      await applyChangeSurface()
+    } catch (err) {
+      if (changeMapFor(changeChoice) !== map) return
+      await selectChange(null)
+      showError(errorText(err))
+      return
+    }
     syncRoiRateTable()
     refreshColorDisplay()
     updateSurfaceReport()
@@ -1672,7 +1750,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     if (dockedTab === 'function' && funcChoice) return 'function'
     if (dockedTab === 'longitudinal' && changeChoice) return 'longitudinal'
     if (dockedTab === 'morphology' && morphColorable()) return 'morphology'
-    if (dockedTab === 'atlas' && lastAtlasSel != null) return 'atlas'
+    if (dockedTab === 'atlas' && activeAtlas) return 'atlas'
     return null
   }
 
@@ -1710,7 +1788,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         // parts so the numbers read as anatomy. Retinotopy uses wheel/rings legends (no bar ticks).
         barTicks: funcChoice.kind === 'somatotopy' ? ['foot', 'hand', 'face'] : undefined,
         reversed: isReversedKey(key),
-        colormaps: colormapInfos.filter((i) => i.key !== LABELS_KEY), // "labels" is atlas-only
+        // Thresholded voxels take index 0, so opaque-at-0 maps would paint them. Also drops "labels".
+        colormaps: colormapInfos.filter((i) => colormapLuts[i.key]?.[3] === 0),
       })
     } else if (target === 'longitudinal' && changeChoice) {
       const map = changeMapFor(changeChoice)
@@ -1753,11 +1832,11 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         reversed: isReversedKey(key),
         colormaps: colormapInfos.filter((i) => i.key !== LABELS_KEY), // "labels" is atlas-only
       })
-    } else if (target === 'atlas' && lastAtlasSel) {
+    } else if (target === 'atlas' && activeAtlas) {
       const key = atlasColormap ?? LABELS_KEY
       const continuous = atlasColormap !== null
       setColorTarget({
-        title: `atlas · ${lastAtlasSel.name}`,
+        title: `atlas · ${activeAtlas.name}`,
         colormap: key,
         legendShape: 'bar',
         // Categorical atlas has no meaningful colormap (colors come from the per-ROI label table, and
@@ -1811,7 +1890,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         applyFunctionColor()
       } else if (t === 'longitudinal') {
         changeColormap = key
-        void applyChangeSurface()
+        repaintSurface(applyChangeSurface())
         refreshColorDisplay()
       } else if (t === 'morphology') {
         morphColormaps[morphActiveMetric()] = key
@@ -1940,7 +2019,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
           client.apiFetch(pair.left).then((x) => x.text()).then((t) => parseGiftiFloat32(t)[0]),
           client.apiFetch(pair.right).then((x) => x.text()).then((t) => parseGiftiFloat32(t)[0]),
         ])
-        if (l && r) {
+        if (l && r && manifest === m) {
           morphShape[key] = [l, r]
           updateSurfaceReport()
         }
@@ -2092,8 +2171,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   const overlayReadout = (): LocationReadout['overlay'] => {
     if (!view) return null
     const target = colorTarget()
-    if (target === 'atlas' && lastAtlasSel) {
-      const name = lastAtlasSel.name
+    if (target === 'atlas' && activeAtlas) {
+      const name = activeAtlas.name
       const raw = view.sampleReportVolume(name)
       if (raw == null) return null
       const value = view.reportVolumeContinuous(name)
@@ -2105,7 +2184,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
           : null
       return { target: 'atlas', label: name, value }
     }
-    if (target === 'function' && funcChoice) {
+    if (target === 'function' && funcChoice && shownFunction()) {
       const vox = view.functionCrosshairVox()
       const v = vox ? view.sampleFunctionFrame(vox, funcChoice.mode.valueFrame) : NaN
       return { target: 'function', label: funcChoice.mode.label, value: num(v) }
@@ -2129,22 +2208,21 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     const specEntries: Array<{ key: string; label: string; entry: { volume: string; labels: string | null } }> = []
     for (const e of m.atlases) specEntries.push({ key: e.name, label: e.label, entry: e })
     reportSpecs = specEntries.map((s) => ({ key: s.key, label: s.label, byId: new Map<number, AtlasLabel>() }))
-    for (const s of specEntries) {
+    const specs = reportSpecs // a late response must not label the next scan's table
+    for (const [i, s] of specEntries.entries()) {
       view.loadReportVolume(s.key, s.entry.volume).then(updateAnatomyReport).catch(() => {})
       if (s.entry.labels) {
         client
           .apiFetch(s.entry.labels)
           .then((r) => r.text())
           .then((tsv) => {
-            const spec = reportSpecs.find((x) => x.key === s.key)
-            if (spec) {
-              for (const e of parseAtlasTsv(tsv)) spec.byId.set(e.id, e)
-              updateAnatomyReport()
-            }
+            for (const e of parseAtlasTsv(tsv)) specs[i].byId.set(e.id, e)
+            updateAnatomyReport()
           })
           .catch(() => {})
       }
     }
+    updateAnatomyReport()
   }
 
   // --- report: bookmarked points + HTML report generation ---
@@ -2159,12 +2237,16 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     })
     .catch(() => {})
 
+  // The function map on screen. A choice is made before its volume loads.
+  const shownFunction = (): FunctionChoice | null => (view?.functionDims() ? funcChoice : null)
+
   // A one-line description of what is overlaid, recorded with each bookmark so a reader can tell
   // why (say) retinotopy values are present on one point and absent on another.
   const overlayDescription = (): string => {
     const parts: string[] = []
-    if (lastAtlasSel) parts.push(`atlas · ${lastAtlasSel.name}`)
-    if (funcChoice) parts.push(`${funcChoice.kind} · ${funcChoice.mode.label}`)
+    if (activeAtlas) parts.push(`atlas · ${activeAtlas.name}`)
+    const func = shownFunction()
+    if (func) parts.push(`${func.kind} · ${func.mode.label}`)
     if (morphMetric !== 'none') parts.push(`morphology · ${morphMetric}`)
     return parts.length ? parts.join(' + ') : 'none'
   }
@@ -2173,7 +2255,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
   // sections the panel has no room for. Null until a subject is loaded and the crosshair has moved.
   const currentReadout = (): LocationReadout | null => {
     if (!view || !manifest || !lastMm) return null
-    const kind = funcChoice?.kind ?? null
+    const kind = shownFunction()?.kind ?? null
     const map = kind === 'retinotopy' ? manifest.function.retinotopy : kind === 'somatotopy' ? manifest.function.somatotopy : null
     return {
       mm: lastMm,
@@ -2190,6 +2272,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
 
   const viewState = (): ViewState => {
     const baseVol = manifest?.volumes[Number(volSelect.value)] ?? null
+    const func = shownFunction()
     return {
       layout: store.get('layout'),
       surfaceKind: surfSelect.value || null,
@@ -2201,9 +2284,9 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         window: { min: volCalLo, max: volCalHi },
         clip: { lo: volClipLo, hi: volClipHi },
       },
-      atlas: lastAtlasSel
+      atlas: activeAtlas
         ? {
-            name: lastAtlasSel.name,
+            name: activeAtlas.name,
             colormap: atlasColormap ?? LABELS_KEY,
             opacity: atlasOpacity,
             continuous: atlasContinuous,
@@ -2222,22 +2305,22 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         range: morphColorable() ? morphRanges[morphActiveMetric()] : null,
         clip: morphColorable() ? morphClip[morphActiveMetric()] : null,
       },
-      function: funcChoice
+      function: func
         ? {
-            kind: funcChoice.kind,
-            mode: funcChoice.mode.label,
+            kind: func.kind,
+            mode: func.mode.label,
             threshold: funcThreshold,
             opacity: funcOpacity,
             brightness: funcBrightness,
             colormap: funcColormapKey(),
             // Retinotopy is cyclic with a fixed domain and exposes no display range (see the panel).
-            displayRange: funcChoice.kind === 'retinotopy' ? null : { min: funcCalMin, max: funcCalMax },
+            displayRange: func.kind === 'retinotopy' ? null : { min: funcCalMin, max: funcCalMax },
             clip: { lo: funcClipLo, hi: funcClipHi },
           }
         : null,
       longitudinal: (() => {
         const map = changeMapFor(changeChoice)
-        if (!map || !changeChoice) return null
+        if (!map) return null
         const info = manifest?.longitudinal ?? null
         const values = cachedChange(map.key)
         return {
@@ -2262,8 +2345,6 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       apiFetch: (path) => client.apiFetch(path),
       app: { name: 'brainana-viewer', version: __APP_VERSION__, buildId },
       dataset: () => {
-        // Resolved on each call: the dialog stays open across a monkey switch, and a report must
-        // describe the subject it was generated from, not the one that was loaded when it opened.
         const current = store.get('sourceId')
         const entry = sources.list().find((s) => s.id === current) ?? null
         return {
@@ -2284,8 +2365,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       loadedAssets: () => view?.loadedAssets() ?? [],
       currentReadout,
       viewState,
-      // Supplied as a closure so generate.ts stays ignorant of dashboard internals, and resolved
-      // at generation time like dataset() -- the scan can change while the dialog is open.
+      // Supplied as a closure so generate.ts stays ignorant of dashboard internals.
       longitudinal: () => {
         const info = manifest?.longitudinal ?? null
         if (!info || !changeMapFor(changeChoice)) return null
@@ -2323,8 +2403,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     // A point can only be bookmarked once the crosshair has a position — on a fresh load NiiVue
     // emits nothing until the first interaction, and an enabled button that silently did nothing
     // would read as broken.
-    addPointBtn.disabled = !ready || !lastMm
-    reportBtn.disabled = !ready
+    addPointBtn.disabled = !scanLoaded || !lastMm
+    reportBtn.disabled = !scanLoaded || pendingLoads > 0
     const count = bookmarks.count()
     pointCount.textContent = String(count)
     pointListHead.textContent = count === 0 ? 'bookmarked' : `bookmarked (${count})`
@@ -2397,7 +2477,12 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       bookmarks,
       sourceId,
       sourceLabel: source ? (source.customLabel ?? source.label) : null,
+      onClose: () => {
+        root.inert = false
+        reportBtn.focus()
+      },
     })
+    root.inert = true // Tab could otherwise reach the scan picker and swap the scan under the report
   })
 
   // --- subject loading ---
@@ -2411,7 +2496,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     scan: ScanSummary | null
     volumeKey: string | null
     surfaceKind: string | null
-    camera: { azimuth: number; elevation: number; scale: number; baseScale: number }
+    camera: { azimuth: number; elevation: number; scale: number }
     crosshairMm: [number, number, number] | null
     dockedTab: 'atlas' | 'morphology' | 'function' | 'longitudinal' | null
     // The overlay actually painted on the surface right now (at most one of atlas/function); plus the
@@ -2469,17 +2554,14 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     // synthetic entry (categorical restore) is only meaningful for the atlas target. It is
     // labelled "none" — a categorical atlas has no continuous colormap; its colors come from the
     // per-ROI label table (the ROI list above), so the picker reads "none" with a neutral swatch.
-    const built = buildColormapRegistry(availableColormaps(created.slices))
+    const built = buildColormapRegistry(created.slices.colormapNames('continuous').map((name) => name.toLowerCase()))
     colormapInfos = [{ key: LABELS_KEY, label: 'none', group: 'Brainana' }, ...built]
     // Reversed twins are registered and sampled, but deliberately NOT added to colormapInfos:
     // infos is what the picker LISTS, gradients/luts is what can be RENDERED. The reverse toggle
     // reaches the twins by key, so the dropdown stays one row per map instead of two.
     const baseKeys = built.map((c) => c.key)
-    // Only the maps that actually gained a twin may be reversed. NiiVue substitutes `gray` for an
-    // unregistered key instead of throwing, so an ungated toggle would silently repaint the
-    // overlay in grayscale and look like a deliberate choice.
-    reversibleColormaps = new Set(created.registerReversedColormaps(baseKeys))
-    const assets = buildColormapAssets(created.slices, [...baseKeys, ...baseKeys.map(reversedKey)])
+    const assets = buildColormapAssets(baseKeys)
+    reversibleColormaps = assets.reversible
     colormapGradients = { ...assets.gradients, [LABELS_KEY]: 'linear-gradient(90deg, #6b6b6b, #6b6b6b)' }
     colormapLuts = assets.luts
     colorDisplay = createColorDisplay(colorDisplayCallbacks, colormapGradients, colormapInfos)
@@ -2529,6 +2611,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
     const run = ++loadRun
     const stale = () => run !== loadRun
     const label = subjectId.replace(/^sub-/, '')
+    const sameSource = store.get('sourceId') === sourceId // scan ids repeat across datasets
     showLoading(`Loading ${label}…`)
     // Capture the outgoing view before any state is overwritten, so it can be restored onto the new
     // subject. Only when a view already exists (the first load has nothing to preserve).
@@ -2541,12 +2624,16 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
             camera: view.getCamera(),
             crosshairMm: lastCrosshairMm,
             dockedTab,
-            // lastAtlasSel (not atlasEntries.length) marks an active atlas: a continuous atlas has
-            // no ROIs (atlasEntries === []) yet is still a painted overlay to restore. Matches colorTarget().
-            activeOverlay: funcChoice ? 'function' : lastAtlasSel != null ? 'atlas' : null,
+            // wantedAtlas (not atlasEntries.length) marks an active atlas: a continuous atlas has
+            // no ROIs (atlasEntries === []) yet is still a painted overlay to restore.
+            activeOverlay: funcChoice ? 'function' : wantedAtlas ? 'atlas' : null,
             lastAtlasSel,
             lastFuncChoice,
-            atlas: { opacity: atlasOpacity, colormap: atlasColormap, hidden: new Set(atlasHidden) },
+            // While a new atlas loads, the colormap and hidden ROIs still belong to the previous one.
+            atlas:
+              wantedAtlas === activeAtlas
+                ? { opacity: atlasOpacity, colormap: atlasColormap, hidden: new Set(atlasHidden) }
+                : { opacity: atlasOpacity, colormap: null, hidden: new Set() },
             func: { threshold: funcThreshold, opacity: funcOpacity, brightness: funcBrightness, colormap: funcColormap, calMin: funcCalMin, calMax: funcCalMax, clipLo: funcClipLo, clipHi: funcClipHi },
             morph: {
               metric: morphMetric,
@@ -2557,6 +2644,9 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
             },
           }
         : null
+    scanLoaded = false
+    syncReportControls()
+    syncFovControls() // a second base-volume request would supersede this scan's own
     try {
       const fetched = (await files.getManifest(sourceId, subjectId, wantScanId)) as unknown as Manifest
       if (stale()) return
@@ -2610,26 +2700,32 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
 
       view = await (viewReady ??= ensureView())
       if (stale()) return
-
       // Apply the sticky fov preference to the incoming subject. It degrades to 'best' when this
       // dataset has no full-FOV volume, without clearing the preference, so a later subject that
       // does have one comes up in full FOV again.
       fovMode = resolveFovMode(fovPref, manifest.fullFov != null)
       const baseVol = manifest.volumes[volIdx]
-      const baseUrl = fovMode === 'full' ? manifest.fullFov?.url : baseVol?.url
+      const baseUrl = (fovMode === 'full' ? manifest.fullFov?.url : baseVol?.url) ?? null
+      const keepsSpace = sameSource && sameSpace(snap?.scan ?? null, manifest.scan ?? null)
+      if (!keepsSpace || !baseUrl) {
+        view.forgetCrosshair()
+        lastMm = lastCrosshairMm = null
+        coordEditor.clear()
+      }
       // Honour setBaseVolume's latest-wins result here as the other two call sites do. Switching
       // subjects while one is still loading makes this load the LOSER, and re-seeding the underlay
       // rail from a volume that was never applied would set the window/clip for the wrong image.
       // A subject with NO volume still syncs, because that call is also what hides the rail —
       // skipping it would leave the previous subject's rail on screen.
-      const superseded = baseUrl ? !(await view.setBaseVolume(baseUrl, 1)) : false
+      const superseded = !(await view.setBaseVolume(baseUrl, 1))
       if (stale()) return
       if (!superseded) syncVolumeControls() // seed the underlay rail (window/clip/zoom), or hide it
       syncFovControls() // reflect availability + mode for this subject on the fov switch
       // Reference surface for node lookup (pial in world space; fall back to white).
       await view.setReference(manifest.surfaces.pial ?? manifest.surfaces.white)
       if (stale()) return
-      if (surfDefault) await applySurface(surfDefault)
+      currentNode = null // a vertex of the previous reference; the crosshair restore below finds the new one
+      await applySurface(surfDefault ?? '') // no surface clears the previous scan's
       if (stale()) return
       setActiveLayout(store.get('layout')) // sizes the surface pane before we auto-fit
       // Fresh load: frame the mesh to this pane. A snapshot restore instead reapplies the saved
@@ -2660,7 +2756,6 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       if (snap?.activeOverlay === 'atlas' && lastAtlasSel) {
         await selectAtlas(lastAtlasSel) // selectAtlas sets colormap (magma for float atlases, else categorical), hidden→∅
         if (stale()) return
-        view!.setSurfaceOverlayOpacity(atlasOpacity)
         if (snap.atlas.colormap && snap.atlas.colormap !== atlasColormap) {
           atlasColormap = snap.atlas.colormap
           applyAtlasColormap() // re-apply the saved colormap override on vol + surf
@@ -2695,11 +2790,11 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
           onOpacity: (v) => {
             funcOpacity = v
             view!.setFunctionalOpacity(v)
-            void applyFunctionSurface() // opacity also drives the surface layer
+            repaintSurface(applyFunctionSurface()) // opacity also drives the surface layer
           },
           onBrightness: (v) => {
             funcBrightness = v
-            void applyFunctionSurface()
+            repaintSurface(applyFunctionSurface())
           },
         },
         { opacity: funcOpacity, brightness: funcBrightness },
@@ -2714,12 +2809,12 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
           onSelect: (choice) => void selectChange(choice),
           onThreshold: (v) => {
             changeThreshold = v
-            void applyChangeSurface()
+            repaintSurface(applyChangeSurface())
             updateSurfaceReport()
           },
           onOpacity: (v) => {
             changeOpacity = v
-            void applyChangeSurface()
+            repaintSurface(applyChangeSurface())
           },
         },
         { opacity: changeOpacity },
@@ -2731,6 +2826,8 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         h('div', { class: 'legend-title' }, ['ROI fits']),
         roiRateTable.element,
       )
+      void selectChange(null) // the outgoing scan's map must not outlive its panel
+      changeThreshold = 0
       void loadRoiRates(manifest)
       changeBtn.hidden = !hasChangeMaps(manifest)
       void loadAgreement(manifest)
@@ -2741,7 +2838,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         await selectFunction(lastFuncChoice, snap.func)
         if (stale()) return
       } else {
-        funcChoice = null
+        await selectFunction(null) // drops the previous scan's volume and any pending load
       }
       loadMorphology(manifest)
 
@@ -2778,14 +2875,31 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
         // lands it somewhere subtly, silently wrong -- worse than not restoring it at all. Only
         // the base template and its base-seeded timepoints share a frame.
         view!.setCamera(snap.camera)
-        if (snap.crosshairMm && sameSpace(snap.scan, manifest.scan ?? null)) view!.moveCrosshairToWorld(snap.crosshairMm)
+        // Elsewhere, re-emit the point NiiVue now shows so the readouts describe the new scan.
+        if (baseUrl) view!.moveCrosshairToWorld(keepsSpace && snap.crosshairMm ? snap.crosshairMm : view!.slices.getCrosshairPos())
       }
 
       main.classList.add('monkey-loaded')
+      loadedManifest = manifest
+      scanLoaded = true
       syncReportControls()
-      hideLoading()
+      syncFovControls()
+      updateSurfaceReport()
+      if (!loadingOverlay.classList.contains('is-error')) hideLoading() // keep an overlay's own failure visible
     } catch (err) {
+      if (stale()) return
       showError(errorText(err))
+      if (manifest && manifest === loadedManifest) {
+        // Only the fetch failed: the previous scan is intact, so point the pickers back at it.
+        scanLoaded = true
+        monkeySelect.value = `${store.get('sourceId')}::${store.get('subjectId')}`
+        populateScanSelect(manifest)
+        syncReportControls()
+        syncFovControls()
+      } else {
+        loadingText.textContent = errorText(err) // not dismissible
+        if (!manifest) monkeySelect.value = '' // nothing loaded: let the same subject be picked again
+      }
     }
   }
 
@@ -2919,7 +3033,7 @@ export function mountDashboard(root: HTMLElement, deps: Deps): void {
       // is no current node yet (or no adjacency for its hemisphere).
       const node = (currentNode && view.walkNode(currentNode, x, y, surfaceCanvas)) || view.pickNodeAtScreen(x, y, surfaceCanvas)
       if (!node) return
-      const refWorld = view.refNodeWorld(node)
+      const refWorld = view.referenceVertexWorld(node)
       if (refWorld) {
         view.moveCrosshairToWorld(refWorld) // syncs slices + re-pins via onCrosshair
       } else {

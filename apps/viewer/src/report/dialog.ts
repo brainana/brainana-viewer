@@ -17,6 +17,7 @@ export interface ReportDialogDeps {
   /** Null for a subject loaded without a source scope — the dataset destination is then unusable. */
   sourceId: string | null
   sourceLabel: string | null
+  onClose: () => void
 }
 
 // Above this many points the capture loop is long and the file large enough to warn about.
@@ -30,7 +31,7 @@ function defaultFilename(subjectId: string | null): string {
 }
 
 export function mountReportDialog(deps: ReportDialogDeps): void {
-  const { client, context, bookmarks, sourceId, sourceLabel } = deps
+  const { client, context, bookmarks, sourceId, sourceLabel, onClose } = deps
   const exporter = new ServerExport(client)
 
   const overlay = h('div', { class: 'overlay' })
@@ -42,6 +43,7 @@ export function mountReportDialog(deps: ReportDialogDeps): void {
     if (busy) return
     unsubscribe()
     overlay.remove()
+    onClose()
   }
   dismissOnBackdrop(overlay, close)
 

@@ -27,9 +27,8 @@ Two **rendering modes** exist underneath every colored overlay:
   continuous atlases.
 - **Labels** (categorical): integer ids → a per-id color table. Used by parcellation atlases.
 
-The surface layer is *always* driven by a **256-entry categorical LUT** (NiiVue mesh `colormapLabel`),
-even in ramp mode — a continuous colormap is sampled into 256 bins so the mesh and the slices derive
-identical colors. Bin 0 is reserved **transparent** everywhere (the no-data / masked slot).
+Atlas and function surface layers use a categorical LUT (NiiVue mesh `colormapLabel`). In ramp mode
+the colormap is sampled into 256 bins so the mesh and the slices derive identical colors. Bin 0 is reserved **transparent** everywhere (the no-data / masked slot).
 
 ---
 
@@ -37,22 +36,25 @@ identical colors. Bin 0 is reserved **transparent** everywhere (the no-data / ma
 
 | Concern | Where | Notes |
 |---|---|---|
-| Custom Brainana colormaps (stops) | `niivue/colormaps.ts` | `ECCENTRICITY_STOPS`, `SOMATOTOPY_STOPS` (reversed eccentricity), `POLAR_STOPS` (cyclic wheel), `POLAR_LR_STOPS` (L/R split), `CURVATURE_BINARY`. Assembled into `COLORMAPS` and installed with `registerColormaps(nv)`. |
-| matplotlib diverging maps | `niivue/colormaps.ts` | `DIVERGING_STOPS` — the twelve matplotlib diverging maps (`coolwarm`, `bwr`, `seismic`, `spectral`, `rdbu`, `rdylbu`, `rdylgn`, `rdgy`, `prgn`, `piyg`, `brbg`, `puor`), from matplotlib's own anchors. NiiVue ships only `blue2red`. They join `COLORMAPS`, so `registerColormaps(nv)` installs them too. |
-| Reversed twins | `niivue/colormaps.ts` + `data/colormap.ts` | `reverseColormap(rgba)` / `registerReversed(nv, keys)` build a `<key>_r` for every map; `MultiView.registerReversedColormaps` installs them on **both** instances. Key helpers (`reversedKey`, `baseColormapKey`, `toggleReversedKey`, `isReversedKey`) are pure and live in `data/colormap.ts`. |
-| Sampling to previews + LUTs | `niivue/colormaps.ts` | `buildColormapAssets(nv, keys)` samples each registered map once into `{ gradients, luts }`. `availableColormaps(nv)` lists what NiiVue knows. |
+| Custom Brainana colormaps (stops) | `niivue/colormaps.ts` | `ECCENTRICITY_STOPS`, `SOMATOTOPY_STOPS` (reversed eccentricity), `POLAR_STOPS` (cyclic wheel), `POLAR_LR_STOPS` (L/R split), `CURVATURE_BINARY`. Assembled into `COLORMAPS` and installed globally with `registerColormaps()`. |
+| matplotlib diverging maps | `niivue/colormaps.ts` | `DIVERGING_STOPS` — the twelve matplotlib diverging maps (`coolwarm`, `bwr`, `seismic`, `spectral`, `rdbu`, `rdylbu`, `rdylgn`, `rdgy`, `prgn`, `piyg`, `brbg`, `puor`), from matplotlib's own anchors. NiiVue ships only `blue2red`. They join `COLORMAPS`, so `registerColormaps()` installs them too. |
+| Reversed twins | `niivue/colormaps.ts` + `data/colormap.ts` | `buildColormapAssets(keys)` builds a `<key>_r` for every map with `reverseColormap(rgba)` and registers it; the returned `reversible` set gates the toggle. Key helpers (`reversedKey`, `baseColormapKey`, `toggleReversedKey`, `isReversedKey`) are pure and live in `data/colormap.ts`. |
+| Sampling to previews + LUTs | `niivue/colormaps.ts` | `buildColormapAssets(keys)` samples each registered map and its twin once into `{ gradients, luts, reversible }`. `colormapLut(key)` samples one map. NiiVue's `colormapNames('continuous')` lists what it knows. |
 | Catalog metadata | `data/colormap.ts` | `ColormapInfo` (key/label/group), `BRAINANA_COLORMAPS`, `BUILTIN_COLORMAPS`, `COLORMAP_REGISTRY`, group ordering (`GROUP_ORDER`), `buildColormapRegistry(availableKeys)` (Brainana first, then whatever NiiVue reports), and preview helpers `gradientFromStops` / `gradientFromRgba`. |
-| Runtime asset store | `ui/dashboard.ts` | `colormapLuts`, `colormapGradients`, `colormapInfos` — built once after the view exists (from `buildColormapAssets` + `buildColormapRegistry`) and handed to the color-display picker. Live fallback for an unsampled key: `view.colormapLut(name)` (`multiView.ts`). |
+| Runtime asset store | `ui/dashboard.ts` | `colormapLuts`, `colormapGradients`, `colormapInfos` — built once after the view exists (from `buildColormapAssets` + `buildColormapRegistry`) and handed to the color-display picker. Live fallback for an unsampled key: `colormapLut(key)` (`niivue/colormaps.ts`). |
 
 The Brainana keys you will see referenced: `brainana_polar_lr`, `brainana_polar_angle`,
 `brainana_eccentricity`, `brainana_somatotopy`, `brainana_curvature`.
 
 **Reversal rides in the key.** `viridis_r` is a real registered colormap, not a flag — so every
-apply path (volume `setColormap`, native mesh `layer.colormap`, the sampled-LUT path), the report
+apply path (volume `setVolume({ colormap })`, native mesh `layer.colormap`, the sampled-LUT path), the report
 and the session snapshot carry it with no extra plumbing. The split that makes this work: **`colormapInfos`
 is what the picker LISTS (base maps only), `colormapGradients`/`colormapLuts` is what can be
 RENDERED (both directions)**. `buildColormapRegistry` filters reversed keys out of the list, and the
 colour dock's `reverse` toggle rewrites the active key through the *same* `onColormap` handler.
+
+**The function picker lists only maps whose LUT index 0 is transparent.** Thresholded voxels map to
+index 0, so an opaque one (`brainana_curvature`, `bcgwhw`, `bcgwhw_dark`) would paint them.
 
 **A diverging map's neutral colour must sit at index 128.** `buildColormap` spaces stops evenly over
 1..255, so that holds exactly when a map has an **odd** number of stops — which is why every entry in
@@ -65,9 +67,9 @@ with `symmetricRobustRange`, and it is that pairing that puts zero on the neutra
 
 | Overlay | State (dashboard) | Default source | Volume apply | Surface apply | Reset |
 |---|---|---|---|---|---|
-| **Morphology** | `morphColormaps[metric]` (+ `morphRanges`, `morphSymmetric`, `morphClip`) | `MORPH_DEFAULT_COLORMAP` — **single source of truth**, defined in `multiView.ts`, imported by the dashboard | *(none — morphology is surface-only)* | `applyMorphologyDisplay()` → NiiVue **native mesh `layer.colormap`** string (`multiView.ts` `#morphColormap`, `#morphSpecs`) | per-metric via `MORPH_DEFAULT_COLORMAP` / `MORPH_DEFAULT_RANGE` / `MORPH_DEFAULT_SYMMETRIC` |
+| **Morphology** | `morphColormaps[metric]` (+ `morphRanges`, `morphClip`) | `MORPH_DEFAULT_COLORMAP` — **single source of truth**, defined in `multiView.ts`, imported by the dashboard | *(none — morphology is surface-only)* | `applyMorphologyDisplay()` → NiiVue **native mesh `layer.colormap`** string (`multiView.ts` `#morphColormap`, `#morphSpecs`) | per-metric via `MORPH_DEFAULT_COLORMAP` / `MORPH_DEFAULT_RANGE` |
 | **Function map** | `funcColormap: string \| null` (+ `funcCalMin/Max`, `funcClipLo/Hi`, `funcThreshold`, `funcOpacity`, `funcBrightness`) | per-mode `mode.colormap` in `data/functional.ts`; effective key = `funcColormapKey()` = override ?? mode default ?? `'gray'` | `applyFunctional(...)` (`multiView.ts`) — value remapped via `mapFunctionalDisplay` | `applyFunctionSurface()` → `setFunctionSurface(...)`; LUT from `surfaceLutFromColormap` (ramp) or `createFunctionalSurfaceLut` (retinotopy) | `funcColormap = null` (back to mode default) + natural range, no clip |
-| **Atlas** | `atlasColormap: string \| null` (+ `atlasDisplayMin/Max`, `atlasClipLo/Hi`, `atlasContinuous`, `atlasDomain`) | categorical by default (`null`); continuous atlases → `CONTINUOUS_DEFAULT = 'magma'` | `applyAtlasColormap()`: ramp → `setAtlasContinuous`; labels → `setAtlasColortable(buildLabelColortable(...))` | ramp → `setAtlasSurfaceContinuous`; labels → `updateSurfaceOverlayTable(buildLabelColortable(...))` | `atlasContinuous ? CONTINUOUS_DEFAULT : null` + full range, no clip |
+| **Atlas** | `atlasColormap: string \| null` (+ `atlasDisplayMin/Max`, `atlasClipLo/Hi`, `atlasContinuous`, `atlasDomain`) | categorical by default (`null`); continuous atlases → `CONTINUOUS_DEFAULT = 'magma'` | `applyAtlasColormap()`: ramp → `setAtlasContinuous`; labels → `setAtlasColortable(buildLabelColortable(...))` | ramp → `setAtlasSurfaceContinuous`; labels → `applyOverlay()` → `setSurfaceOverlay(...)` with a `buildLabelColortable(...)` table | `atlasContinuous ? CONTINUOUS_DEFAULT : null` + full range, no clip |
 
 The **base volume** (underlay) is grayscale with an intensity window + optional value clip
 (`setVolumeWindow` in `multiView.ts`); it is not a colormap overlay and is out of scope here except
@@ -85,7 +87,7 @@ Modes come from `functionalModes(kind, frames)` (`data/functional.ts`): retinoto
 (`brainana_polar_lr`) + `eccentricity` (`brainana_eccentricity`); somatotopy → `bodyPosition`
 (`brainana_somatotopy`).
 
-- **Volume**: `cal_min`/`cal_max` are pinned to the map's *natural* range (keeps index-0 transparent
+- **Volume**: `calMin`/`calMax` are pinned to the map's *natural* range (keeps index-0 transparent
   for masking); the user **display window** (`funcCalMin/Max`) is applied as a **color remap**
   (`mapFunctionalDisplay`) so narrowing it changes contrast without hiding voxels.
 - **Surface**: `quantizeFunctionalSurfaceValues(value, mode, range)` quantizes per-vertex values into
@@ -117,11 +119,10 @@ they silently desync.
   side to keep in sync (documented, not a bug).
 
 The **shared bridge** from "a continuous colormap" to "a mesh/volume categorical table" is
-`MultiView.#surfaceColortableFromColormap(cmapLut)` = `#lutToColortable(surfaceLutFromColormap(cmapLut).lut)`,
-used by the atlas volume, the atlas surface, and (via a pre-built LUT) the function surface — so all
-three derive identical colors from the same colormap. Categorical atlases instead build their table
-from authored/procedural ROI colors via `buildLabelColortable` (`data/atlas.ts`). Both feed the one
-mesh choke point `#applyLabelLutAt`.
+`surfaceLutFromColormap(cmapLut)` (`data/functional.ts`), used by the atlas volume, the atlas surface,
+and (via a pre-built LUT) the function surface — so all three derive identical colors from the same
+colormap. Categorical atlases instead build their table from authored/procedural ROI colors via
+`buildLabelColortable` (`data/atlas.ts`). Both reach the mesh as `colormapLabel` through `#setLayer`.
 
 ---
 
@@ -213,29 +214,23 @@ hidden clip) simply blanks its grid cells.
 ## 7. Invariants & gotchas (read before editing)
 
 1. **Bin 0 is transparent, everywhere.** Every surface LUT reserves index 0 for masked/no-data
-   vertices (`surfaceLutFromColormap`, `createFunctionalSurfaceLut`, `quantize*`). A layer that keeps
-   its default `colormap: 'gray'` has bin 0 = **opaque black**, which blacks out the whole surface —
-   which is exactly why `#applyLabelLutAt` must succeed (its failure is now logged via
-   `console.warn`, not swallowed).
+   vertices (`surfaceLutFromColormap`, `createFunctionalSurfaceLut`, `quantize*`). `#loadOverlay` adds
+   layers at opacity 0, so the default colormap never shows before `#setLayer` applies the LUT.
 2. **Reversal must not move index 0.** `reverseColormap` flips entries 1..n-1 and leaves index 0
    exactly where it is. Index 0 is the reserved masked / no-data *slot*, not a colour — reversing it
    along with the rest would drop transparency into the middle of the ramp and paint the map's first
    colour onto every masked vertex.
-3. **`makeLabelLut` clamps ids above `global_max`.** NiiVue builds the mesh LUT with
-   `makeLabelLut(table, 255, layer.global_max)`; ids above `global_max` collapse to one color. For
-   split-id atlases (e.g. MacBNA left ≤152 / right up to 304, D99) `#applyLabelLutAt` **forces** each
-   layer's `global_max` to span the colortable so both hemispheres get the full LUT. Do not remove
-   that.
-4. **Never fire two concurrent `applyFunctionSurface()`.** The function surface layer inits with
-   `colormap: 'gray'` and the transparent colortable is applied afterward; a second concurrent call
-   can lose the race and leave the gray colormap (opaque black). `selectFunction` applies the surface
+3. **Do not pass `makeLabelLut` a `maxIdx`.** It collapses ids above the limit to one color. Split-id
+   atlases (e.g. MacBNA left ≤152 / right up to 304, D99) need the full table on both hemispheres.
+4. **Never fire two concurrent `applyFunctionSurface()`.** Both write the one shared
+   surface layer (`#overlay`), so a stale pass can land last. `selectFunction` applies the surface
    exactly once (via `applyFunctionColor`); restore/override settings are threaded *through*
    `selectFunction(choice, preserve)`, never applied by a second pass.
-5. **Volume `cal_min`/`cal_max` for func stay at the natural range.** Display windowing is a color
+5. **Volume `calMin`/`calMax` for func stay at the natural range.** Display windowing is a color
    remap (`mapFunctionalDisplay`), not a cal change — this keeps index-0 reserved for masking. The
    surface mirrors it via the `range` arg to `quantizeFunctionalSurfaceValues`.
 6. **Same colormap → same colors on vol + surf.** Continuous overlays must both go through
-   `#surfaceColortableFromColormap` (or the same sampled LUT) and the same `quantizeScalarToBins`
+   `surfaceLutFromColormap` (or the same sampled LUT) and the same `quantizeScalarToBins`
    quantization, or the mesh and slices drift apart.
 
 ---
@@ -248,7 +243,7 @@ hidden clip) simply blanks its grid cells.
   stop count so the neutral colour lands on index 128, and a `CURATED` row in `data/colormap.ts`
   grouping it `Diverging`. Take the stops from matplotlib rather than eyeballing them — an off-centre
   neutral reads as signal. Nothing else is needed: the reversed twin is derived automatically.
-- **Reverse a colormap**: nothing to add. `registerReversedColormaps` builds a `<key>_r` for every
+- **Reverse a colormap**: nothing to add. `buildColormapAssets` builds a `<key>_r` for every
   map at startup, and the dock's toggle flips the active key. If a map should NOT be reversible,
   hide the toggle for that target with `ColorDisplayTarget.showReverse: false`.
 - **Change a morphology default**: edit `MORPH_DEFAULT_COLORMAP` in `multiView.ts` (the only place).

@@ -1,7 +1,7 @@
 // Unit tests for custom LUTs (viewer/src/niivue/colormaps.ts).
 // Key invariant: somatotopy is the eccentricity ramp REVERSED (blue at 0 → red at 100).
 import assert from 'node:assert/strict'
-import { buildColormap, reverseColormap, ECCENTRICITY_STOPS, SOMATOTOPY_STOPS, POLAR_STOPS, COLORMAPS, CURVATURE_BINARY } from '../apps/viewer/src/niivue/colormaps.ts'
+import { buildColormap, buildColormapAssets, registerColormaps, reverseColormap, ECCENTRICITY_STOPS, SOMATOTOPY_STOPS, POLAR_STOPS, COLORMAPS, CURVATURE_BINARY } from '../apps/viewer/src/niivue/colormaps.ts'
 
 let passed = 0
 const ok = (name) => {
@@ -65,6 +65,10 @@ ok('polar-angle wheel has 17 valid stops')
   assert.deepEqual([COLORMAPS.bwr.R[1], COLORMAPS.bwr.G[1], COLORMAPS.bwr.B[1]], [0, 0, 255], 'bwr starts blue')
   assert.deepEqual([COLORMAPS.bwr.R[2], COLORMAPS.bwr.G[2], COLORMAPS.bwr.B[2]], [255, 255, 255], 'bwr is white at zero')
   assert.deepEqual([COLORMAPS.bwr.R[3], COLORMAPS.bwr.G[3], COLORMAPS.bwr.B[3]], [255, 0, 0], 'bwr ends red')
+  registerColormaps()
+  const { luts } = buildColormapAssets(['bwr'])
+  assert.deepEqual([...luts.bwr.slice(64 * 4, 65 * 4)], [126, 126, 255, 255])
+  assert.deepEqual([...luts.bwr_r.slice(0, 8)], [0, 0, 0, 0, 255, 0, 0, 255])
   // PRGn's ColorBrewer endpoints.
   assert.deepEqual([COLORMAPS.prgn.R[1], COLORMAPS.prgn.G[1], COLORMAPS.prgn.B[1]], [64, 0, 75], 'PRGn starts #40004b')
   assert.deepEqual([COLORMAPS.prgn.R[11], COLORMAPS.prgn.G[11], COLORMAPS.prgn.B[11]], [0, 68, 27], 'PRGn ends #00441b')

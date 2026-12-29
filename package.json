@@ -47,7 +47,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@niivue/niivue": "^0.69.0",
+    "@niivue/niivue": "1.0.0-rc.369",
     "electron": "^43.5.1",
     "electron-builder": "^26.15.3",
     "eslint": "^10.9.1",

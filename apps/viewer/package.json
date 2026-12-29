@@ -12,7 +12,7 @@
     "@brainana/ui": "*",
     "@brainana/niivue-kit": "*",
     "@brainana/imaging-math": "*",
-    "@niivue/niivue": "^0.69.0",
+    "@niivue/niivue": "1.0.0-rc.369",
     "fflate": "^0.8.2",
     "nifti-reader-js": "^0.8.0"
   }
