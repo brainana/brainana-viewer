@@ -15,7 +15,7 @@ export type ColormapGroup =
   | 'Other'
 
 export interface ColormapInfo {
-  /** Name passed to nv.setColormap / mesh-layer colormap. */
+  /** Name passed to setVolume / mesh-layer colormap. */
   key: string
   /** UI label. */
   label: string
@@ -25,7 +25,7 @@ export interface ColormapInfo {
   cyclic?: boolean
 }
 
-// The brainana custom LUTs (registered on every NiiVue instance by registerColormaps).
+// The brainana custom LUTs (registered globally by registerColormaps).
 export const BRAINANA_COLORMAPS: ColormapInfo[] = [
   { key: 'brainana_eccentricity', label: 'eccentricity', group: 'Brainana' },
   { key: 'brainana_somatotopy', label: 'body position', group: 'Brainana' },
@@ -50,7 +50,7 @@ export const BUILTIN_COLORMAPS: ColormapInfo[] = [
 ]
 
 // Static fallback registry (Brainana first, then a curated built-in subset). The live picker
-// prefers buildColormapRegistry(nv.colormaps()) so every map NiiVue offers is available.
+// prefers buildColormapRegistry(nv.colormapNames('continuous')) so every map NiiVue offers is available.
 export const COLORMAP_REGISTRY: ColormapInfo[] = [...BRAINANA_COLORMAPS, ...BUILTIN_COLORMAPS]
 
 export function colormapInfo(key: string): ColormapInfo | undefined {
@@ -59,7 +59,7 @@ export function colormapInfo(key: string): ColormapInfo | undefined {
 
 // --- reversed maps ----------------------------------------------------------------------------
 // Reversal is carried IN THE KEY (`viridis` → `viridis_r`) rather than as a separate flag. Every
-// apply path already takes a colormap name -- the volume's setColormap, the mesh layer's native
+// apply path already takes a colormap name -- the volume's setVolume, the mesh layer's native
 // `colormap`, and the sampled-LUT path -- as do the report and the session snapshot, so a reversed
 // map needs no plumbing of its own: register the flipped table under the suffixed name and the
 // existing string carries it everywhere. The picker lists only base maps and offers a toggle.
@@ -98,7 +98,7 @@ export const GROUP_ORDER: ColormapGroup[] = [
 
 // Curated group + label for the well-known matplotlib / NiiVue built-ins (keyed lower-case).
 // Names not listed here fall back to a lower-cased label in the "Other" group, so the picker
-// always lists everything nv.colormaps() reports without needing an exhaustive table.
+// always lists everything nv.colormapNames('continuous') reports without needing an exhaustive table.
 const CURATED: Record<string, { group: ColormapGroup; label?: string }> = {
   // Perceptually uniform sequential
   viridis: { group: 'Perceptually Uniform' },
@@ -201,8 +201,8 @@ export function gradientFromStops(stops: RGB[]): string {
 }
 
 /**
- * A CSS gradient sampled from a flat RGBA LUT (length = entries·4, as returned by NiiVue's
- * `colormap()`), taking `samples` evenly-spaced colors. Alpha is ignored for the preview.
+ * A CSS gradient sampled from a flat RGBA LUT (length = entries·4, as returned by
+ * `colormapLut()`), taking `samples` evenly-spaced colors. Alpha is ignored for the preview.
  */
 export function gradientFromRgba(rgba: ArrayLike<number>, samples = 16): string {
   const entries = Math.floor(rgba.length / 4)

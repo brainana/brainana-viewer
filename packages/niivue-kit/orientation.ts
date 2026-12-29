@@ -1,7 +1,7 @@
 // Surface-pane orientation widget (the R/L · A/P · S/I axis cross from v1.2.25). An SVG
-// overlay recomputed live from the render instance's camera (renderAzimuth/renderElevation),
+// overlay recomputed live from the render instance's camera (azimuth/elevation),
 // independent of pan/zoom. The axis pointing toward the viewer is highlighted.
-import type { Niivue } from '@niivue/niivue'
+import type { NiiVue } from '@niivue/niivue/webgl2'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const SIZE = 96
@@ -10,7 +10,7 @@ const R = 34
 
 // The surface vertices are standard FreeSurfer surface-RAS (+x Right, +y Anterior, +z
 // Superior) — confirmed from the GIFTI VolGeom header. But NiiVue's render camera
-// (renderAzimuth) maps world +y toward the BACK of the view, so projecting the raw RAS +y
+// (azimuth) maps world +y toward the BACK of the view, so projecting the raw RAS +y
 // as "Anterior" put the A/P labels backwards. The A/P label directions are therefore flipped
 // here to match the rendered brain: anterior is drawn along −y, posterior along +y. R/L/S/I
 // are unaffected.
@@ -37,14 +37,14 @@ function project(v: [number, number, number], azDeg: number, elDeg: number): { s
 }
 
 export class OrientationGizmo {
-  #nv: Niivue
+  #nv: NiiVue
   #svg: SVGSVGElement
   #labels = new Map<string, SVGTextElement>()
   #lines = new Map<string, SVGLineElement>()
   #raf = 0
   #last = ''
 
-  constructor(container: HTMLElement, nv: Niivue) {
+  constructor(container: HTMLElement, nv: NiiVue) {
     this.#nv = nv
     const svg = document.createElementNS(SVG_NS, 'svg')
     svg.setAttribute('viewBox', `0 0 ${SIZE} ${SIZE}`)
@@ -73,9 +73,7 @@ export class OrientationGizmo {
   }
 
   #draw(): void {
-    const scene = (this.#nv as unknown as { scene?: { renderAzimuth?: number; renderElevation?: number } }).scene
-    const az = scene?.renderAzimuth ?? 0
-    const el = scene?.renderElevation ?? 0
+    const { azimuth: az, elevation: el } = this.#nv
     const key = `${Math.round(az)}:${Math.round(el)}`
     if (key === this.#last) return
     this.#last = key

@@ -1,10 +1,10 @@
-// Custom LUTs registered on both NiiVue instances (v1.2.25 fidelity):
+// Custom LUTs registered globally (v1.2.25 fidelity):
 //  - eccentricity 0-10: red → blue ramp
 //  - somatotopy: the SAME ramp REVERSED (blue at 0 → red at 100) — the v1.2.22 fix
 //  - polar angle: a cyclic hue wheel
 //  - curvature: binary light/dark gray (sulci/gyri)
 // The color stops are exported so the legends (P5) can be drawn from the same source of truth.
-import type { Niivue } from '@niivue/niivue'
+import { addColormap, lookupColorMap } from '@niivue/niivue/webgl2'
 import { hslToRgb, type RGB } from '../data/colors.ts'
 import { gradientFromRgba } from '../data/colormap.ts'
 
@@ -74,8 +74,8 @@ export const CURVATURE_BINARY: NiiColormap = {
 }
 
 // --- matplotlib diverging maps ---------------------------------------------------------------
-// NiiVue 0.69 ships exactly one diverging map (blue2red), so signed quantities had nowhere sensible
-// to land -- and the change tab's `bwr` default silently fell through to NiiVue's black-to-white
+// NiiVue 0.69 shipped exactly one diverging map (blue2red), so signed quantities had nowhere
+// sensible to land -- and the change tab's `bwr` default silently fell through to NiiVue's black-to-white
 // gray ramp, which is not diverging at all. These stop tables are matplotlib 3.8's own, so the maps
 // match the reference at https://matplotlib.org/stable/users/explain/colors/colormaps.html: the nine
 // ColorBrewer maps are its 11 published anchors, bwr 3, seismic 5, and coolwarm 33 samples of
@@ -134,14 +134,28 @@ export const COLORMAPS: Record<string, NiiColormap> = {
   ...Object.fromEntries(Object.entries(DIVERGING_STOPS).map(([key, stops]) => [key, buildColormap(stops)])),
 }
 
-export function registerColormaps(nv: Niivue): void {
-  for (const [name, cmap] of Object.entries(COLORMAPS)) {
-    try {
-      nv.addColormap(name, cmap)
-    } catch {
-      // colormap may already be registered
+export function registerColormaps(): void {
+  for (const [name, cmap] of Object.entries(COLORMAPS)) addColormap(name, cmap)
+}
+
+// rc.369 exposes the stops. Match its linear interpolation and rounding for previews and surfaces.
+export function colormapLut(key: string): Uint8ClampedArray | null {
+  const cmap = lookupColorMap(key)
+  if (!cmap) return null
+  const { R, G, B, A, I } = cmap
+  const lut = new Uint8ClampedArray(256 * 4)
+  for (let i = 1; i < I.length; i++) {
+    const lo = I[i - 1]
+    const hi = I[i]
+    for (let j = lo; j <= hi; j++) {
+      const t = (j - lo) / (hi - lo)
+      lut[4 * j] = Math.round(R[i - 1] + t * (R[i] - R[i - 1]))
+      lut[4 * j + 1] = Math.round(G[i - 1] + t * (G[i] - G[i - 1]))
+      lut[4 * j + 2] = Math.round(B[i - 1] + t * (B[i] - B[i - 1]))
+      lut[4 * j + 3] = Math.round(A[i - 1] + t * (A[i] - A[i - 1]))
     }
   }
+  return lut
 }
 
 /**
@@ -173,65 +187,22 @@ export function reverseColormap(rgba: ArrayLike<number>): NiiColormap | null {
   return { R, G, B, A, I }
 }
 
-/**
- * Register a reversed twin (`<key>_r`) for each map, so the colour dock's reverse toggle can simply
- * rewrite the active key. Must run on BOTH NiiVue instances, like registerColormaps — a map the
- * surface knows and the slices do not would desync the two (docs §4).
- */
-export function registerReversed(nv: Niivue, keys: string[]): string[] {
-  const created: string[] = []
-  for (const key of keys) {
-    if (key.endsWith('_r')) continue
-    try {
-      const rgba = (nv as unknown as { colormap: (id: string) => ArrayLike<number> }).colormap(key)
-      if (!rgba || rgba.length < 12) continue
-      const table = reverseColormap(rgba)
-      if (table) {
-        nv.addColormap(`${key}_r`, table)
-        created.push(key)
-      }
-    } catch {
-      // A map NiiVue cannot sample gets no reversed twin, and is left out of the returned list so
-      // the caller can hide the toggle for it. Asking NiiVue for an unregistered key does NOT
-      // throw -- it silently substitutes `gray`, which would read as a deliberate colour choice.
-    }
-  }
-  return created
-}
-
-// Sample each colormap's flat RGBA LUT once and derive both the CSS gradient preview and the raw
-// LUT (kept for the legend wheel/rings + the surface categorical LUT, which need actual colors).
-export interface ColormapAssets {
-  gradients: Record<string, string>
-  luts: Record<string, Uint8ClampedArray>
-}
-export function buildColormapAssets(nv: Niivue, keys: string[]): ColormapAssets {
+export function buildColormapAssets(keys: string[]) {
   const gradients: Record<string, string> = {}
   const luts: Record<string, Uint8ClampedArray> = {}
+  const reversible = new Set<string>()
   for (const key of keys) {
-    try {
-      const rgba = (nv as unknown as { colormap: (id: string) => ArrayLike<number> }).colormap(key)
-      if (rgba && rgba.length >= 4) {
-        luts[key] = rgba instanceof Uint8ClampedArray ? rgba : Uint8ClampedArray.from(rgba as ArrayLike<number>)
-        gradients[key] = gradientFromRgba(rgba)
-      } else {
-        gradients[key] = GRAY_GRADIENT
-      }
-    } catch {
-      gradients[key] = GRAY_GRADIENT
-    }
+    const rgba = colormapLut(key)
+    if (!rgba) continue
+    luts[key] = rgba
+    gradients[key] = gradientFromRgba(rgba)
+    const table = reverseColormap(rgba)
+    if (!table) continue
+    const reversed = `${key}_r`
+    addColormap(reversed, table)
+    reversible.add(key)
+    luts[reversed] = colormapLut(reversed)!
+    gradients[reversed] = gradientFromRgba(luts[reversed])
   }
-  return { gradients, luts }
+  return { gradients, luts, reversible }
 }
-
-// All colormap names NiiVue offers (built-ins + any custom maps registered on this instance).
-export function availableColormaps(nv: Niivue): string[] {
-  try {
-    const names = (nv as unknown as { colormaps: () => string[] }).colormaps()
-    return Array.isArray(names) ? names : []
-  } catch {
-    return []
-  }
-}
-
-const GRAY_GRADIENT = 'linear-gradient(90deg, rgb(20,18,13), rgb(236,230,216))'

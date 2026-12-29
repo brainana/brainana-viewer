@@ -38,9 +38,9 @@ packaged desktop app.
 
 | Package | Declared range | Installed | License | Role in the project |
 | --- | --- | --- | --- | --- |
-| **[@niivue/niivue](https://github.com/niivue/niivue)** | `^0.69.0` | 0.69.0 | BSD-2-Clause | WebGL2 neuroimaging viewer — the core rendering engine for the viewer app. Consumed as a shared peer via `@brainana/niivue-kit`. |
+| **[@niivue/niivue](https://github.com/niivue/niivue)** | `1.0.0-rc.369` | 1.0.0-rc.369 | BSD-2-Clause | WebGL2 neuroimaging viewer — the core rendering engine for the viewer app. Consumed as a shared peer via `@brainana/niivue-kit`. |
 | **[fflate](https://github.com/101arrowz/fflate)** | `^0.8.2` | 0.8.3 | MIT | Fast zlib/gzip (de)compression — used by `@brainana/core-client` and the viewer for compressed NIfTI/GIFTI payloads. |
-| **[nifti-reader-js](https://github.com/rii-mango/NIFTI-Reader-JS)** | `^0.8.0` | 0.8.0 | MIT | Parses NIfTI-1/2 volume headers & data — used by `@brainana/imaging-math` (ROI warp, volume→surface projection) and the viewer. |
+| **[nifti-reader-js](https://github.com/rii-mango/NIFTI-Reader-JS)** | `^0.8.0` | 0.8.1 | MIT | Parses NIfTI-1/2 volume headers & data — used by `@brainana/imaging-math` (ROI warp, volume→surface projection) and the viewer. |
 | **[ssh2](https://github.com/mscdex/ssh2)** | `^1.16.0` | 1.17.0 | MIT | Pure-JS SSH/SFTP client — backs the SFTP `DataSource` in `@brainana/core-server` for reading remote pipeline output. |
 
 **Notes**
@@ -69,9 +69,9 @@ and package the product but are not shipped to end users.
 | **[vite](https://vitejs.dev/)** | `^6.0.0` | 6.4.3 | MIT | Frontend dev server + production bundler for the viewer SPA. |
 | **[electron](https://www.electronjs.org/)** | `^43.5.1` | 43.5.1 | MIT | Chromium shell for the desktop app — provides the WebGL2-reliable runtime NiiVue needs. Kept inside the supported window (latest three majors); 33 was eleven majors out of support. |
 | **[electron-builder](https://www.electron.build/)** | `^26.15.3` | 26.15.3 | MIT | Packages per-OS installers (AppImage/deb, dmg, nsis). v25 predates Electron 40 and cannot package it. |
-| **[@niivue/niivue](https://github.com/niivue/niivue)** | `^0.69.0` | 0.69.0 | BSD-2-Clause | Also listed here so it is available at build time for Vite bundling. |
+| **[@niivue/niivue](https://github.com/niivue/niivue)** | `1.0.0-rc.369` | 1.0.0-rc.369 | BSD-2-Clause | Also listed here so it is available at build time for Vite bundling. |
 | **[fflate](https://github.com/101arrowz/fflate)** | `^0.8.2` | 0.8.3 | MIT | (build-time, bundled) — see §2. |
-| **[nifti-reader-js](https://github.com/rii-mango/NIFTI-Reader-JS)** | `^0.8.0` | 0.8.0 | MIT | (build-time, bundled) — see §2. |
+| **[nifti-reader-js](https://github.com/rii-mango/NIFTI-Reader-JS)** | `^0.8.0` | 0.8.1 | MIT | (build-time, bundled) — see §2. |
 
 There is **no dedicated test framework** — tests are plain `*_test.mjs` files
 run by a custom runner (`scripts/run-tests.mjs`) using the Node built-in
@@ -139,8 +139,10 @@ awareness:
 | Package | Pulled in by | License | Purpose |
 | --- | --- | --- | --- |
 | gl-matrix | @niivue/niivue | MIT | Matrix/vector math for WebGL. |
-| zarrita | @niivue/niivue | MIT | Zarr chunked-array reading. |
-| @lukeed/uuid, @ungap/structured-clone, array-equal | @niivue/niivue | MIT | Small utilities. |
+| @niivue/uikit | @niivue/niivue | BSD-2-Clause | NiiVue UI components. |
+| cbor-x | @niivue/niivue | MIT | CBOR encoding. |
+| clipper2-ts | @niivue/niivue | BSL-1.0 | Polygon clipping. |
+| earcut | @niivue/niivue | ISC | Polygon triangulation. |
 | asn1 | ssh2 | MIT | ASN.1 encoding for key parsing. |
 | bcrypt-pbkdf | ssh2 | BSD-3-Clause | Encrypted private-key key-derivation. |
 
@@ -166,8 +168,10 @@ awareness:
 
 | License | Packages / assets |
 | --- | --- |
-| MIT | fflate, nifti-reader-js, ssh2, vite, electron, electron-builder, gl-matrix, zarrita, asn1 (+ most transitives) |
-| BSD-2-Clause | @niivue/niivue |
+| MIT | fflate, nifti-reader-js, ssh2, vite, electron, electron-builder, gl-matrix, cbor-x, asn1 (+ most transitives) |
+| BSD-2-Clause | @niivue/niivue, @niivue/uikit |
+| BSL-1.0 | clipper2-ts |
+| ISC | earcut |
 | BSD-3-Clause | bcrypt-pbkdf |
 | Apache-2.0 | typescript |
 | SIL OFL 1.1 | Source Sans 3, IBM Plex Mono (bundled fonts) |
